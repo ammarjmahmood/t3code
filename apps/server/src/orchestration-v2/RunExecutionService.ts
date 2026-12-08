@@ -42,6 +42,7 @@ import * as Stream from "effect/Stream";
 
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import { triggerNativeChatMirror } from "../provider/NativeChatMirror.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -1385,6 +1386,7 @@ export const layer: Layer.Layer<
             idleFlushClosed = true;
           }
           yield* Ref.set(rootRunFinalized, true);
+          yield* triggerNativeChatMirror(providerThread.driver);
         });
         // The stored rows of the work this run still tracks as open on the given threads.
         const loadTrackedWork = Effect.fn("RunExecutionService.loadTrackedWork")(function* (

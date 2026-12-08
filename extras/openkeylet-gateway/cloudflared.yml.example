@@ -1,0 +1,6 @@
+tunnel: YOUR_TUNNEL_UUID
+credentials-file: /run/secrets/tunnel_creds
+ingress:
+  - hostname: keys.yourdomain.example
+    service: http://gateway:8787
+  - service: http_status:404

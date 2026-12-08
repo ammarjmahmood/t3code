@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Local ACP (Agent Client Protocol) bridge for Freebuff CLI.
+
+Allows T3 Code (and any ACP-compatible client) to drive the Freebuff CLI
+as a native provider with clean multi-turn conversation support.
+"""
+import fcntl
+import glob
+import json
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import uuid
+
+HOME = os.path.expanduser("~")
+FREEBUFF_BIN = os.environ.get("FREEBUFF_BIN", os.path.join(HOME, ".config", "manicode", "freebuff"))
+MANICODE_PROJECTS = os.environ.get("MANICODE_PROJECTS", os.path.join(HOME, ".config", "manicode", "projects"))
+
+
+def send_msg(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def send_result(req_id, result):
+    send_msg({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def send_error(req_id, code, message):
+    send_msg({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def send_update(session_id, update):
+    send_msg({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": update,
+        },
+    })
+
+
+def extract_ai_text(msg: dict) -> str:
+    parts = []
+    if msg.get("content"):
+        parts.append(str(msg["content"]))
+    for blk in msg.get("blocks") or []:
+        if not isinstance(blk, dict):
+            continue
+        btype = blk.get("type")
+        if btype == "text" and blk.get("content"):
+            parts.append(str(blk["content"]))
+        elif btype == "tool" and blk.get("toolName"):
+            parts.append(f"\n[Tool: {blk.get('toolName')}]\n")
+    return "".join(parts)
+
+
+class FreebuffSession:
+    def __init__(self, session_id: str, cwd: str):
+        self.session_id = session_id
+        self.cwd = cwd if os.path.isdir(cwd) else HOME
+        self.master_fd = None
+        self.proc = None
+        self.chat_file = None
+        self.seen_ai_ids = set()
+        self.cancel_event = threading.Event()
+        self._drain_thread = None
+        self._start_pty()
+
+    def _start_pty(self):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        env = {**os.environ, "TERM": "xterm-256color"}
+        self.proc = subprocess.Popen(
+            [FREEBUFF_BIN, "--cwd", self.cwd],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+            env=env,
+        )
+        os.close(slave)
+        self.master_fd = master
+        self._drain_thread = threading.Thread(target=self._drain_loop, daemon=True)
+        self._drain_thread.start()
+        time.sleep(2.5)
+
+    def _drain_loop(self):
+        while self.master_fd is not None:
+            try:
+                r, _, _ = select.select([self.master_fd], [], [], 0.2)
+                if r:
+                    data = os.read(self.master_fd, 8192)
+                    if not data:
+                        break
+            except OSError:
+                break
+
+    def _find_latest_chat_file(self, after_mtime: float):
+        candidates = glob.glob(os.path.join(MANICODE_PROJECTS, "*", "chats", "*", "chat-messages.json"))
+        best = None
+        best_m = after_mtime
+        for p in candidates:
+            try:
+                m = os.path.getmtime(p)
+                if m >= best_m:
+                    best_m = m
+                    best = p
+            except OSError:
+                continue
+        return best
+
+    def prompt(self, text: str) -> str:
+        self.cancel_event.clear()
+        if self.proc is None or self.proc.poll() is not None:
+            self._start_pty()
+
+        if self.chat_file and os.path.exists(self.chat_file):
+            try:
+                for m in json.load(open(self.chat_file, "r", encoding="utf-8")):
+                    if m.get("variant") == "ai" and m.get("id"):
+                        self.seen_ai_ids.add(m["id"])
+            except Exception:
+                pass
+
+        t_send = time.time() - 0.5
+        single = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if "\n" in single:
+            payload = f"\x1b[200~{single}\x1b[201~\r".encode("utf-8")
+        else:
+            payload = (single + "\r").encode("utf-8")
+
+        os.write(self.master_fd, payload)
+
+        sent_len = 0
+        active_ai_id = None
+        deadline = time.time() + 300.0
+
+        while time.time() < deadline:
+            if self.cancel_event.is_set():
+                try:
+                    os.write(self.master_fd, b"\x1b")
+                except OSError:
+                    pass
+                return "cancelled"
+
+            if not self.chat_file or not os.path.exists(self.chat_file):
+                found = self._find_latest_chat_file(t_send)
+                if found:
+                    self.chat_file = found
+
+            if self.chat_file and os.path.exists(self.chat_file):
+                try:
+                    msgs = json.load(open(self.chat_file, "r", encoding="utf-8"))
+                except Exception:
+                    msgs = []
+
+                ai_msgs = [
+                    m for m in msgs
+                    if isinstance(m, dict)
+                    and m.get("variant") == "ai"
+                    and m.get("id", "").startswith("ai-")
+                    and m.get("id") not in self.seen_ai_ids
+                ]
+                if ai_msgs:
+                    target = ai_msgs[-1]
+                    active_ai_id = target.get("id")
+                    full_text = extract_ai_text(target)
+                    if len(full_text) > sent_len:
+                        chunk = full_text[sent_len:]
+                        sent_len = len(full_text)
+                        send_update(self.session_id, {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": chunk},
+                        })
+                    if target.get("isComplete") is True:
+                        self.seen_ai_ids.add(active_ai_id)
+                        return "end_turn"
+
+            time.sleep(0.25)
+
+        if active_ai_id:
+            self.seen_ai_ids.add(active_ai_id)
+        return "end_turn"
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        if self.master_fd is not None:
+            try:
+                os.close(self.master_fd)
+            except Exception:
+                pass
+            self.master_fd = None
+
+
+def extract_prompt_text(prompt_field) -> str:
+    if isinstance(prompt_field, str):
+        return prompt_field
+    if isinstance(prompt_field, list):
+        out = []
+        for item in prompt_field:
+            if isinstance(item, dict):
+                if item.get("type") == "text" and item.get("text"):
+                    out.append(str(item["text"]))
+                elif item.get("type") == "resource" and isinstance(item.get("resource"), dict):
+                    res = item["resource"]
+                    if res.get("text"):
+                        out.append(str(res["text"]))
+        return "\n".join(out)
+    return ""
+
+
+def main():
+    sessions: dict[str, FreebuffSession] = {}
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            continue
+
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            send_result(req_id, {
+                "protocolVersion": 1,
+                "agentInfo": {
+                    "name": "freebuff",
+                    "title": "Freebuff",
+                    "version": "0.2.38",
+                },
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "promptCapabilities": {
+                        "image": False,
+                        "audio": False,
+                        "embeddedContext": True,
+                    },
+                },
+                "authMethods": [],
+            })
+        elif method == "authenticate":
+            send_result(req_id, {})
+        elif method == "session/new":
+            sid = str(uuid.uuid4())
+            cwd = params.get("cwd") or HOME
+            sessions[sid] = FreebuffSession(sid, cwd)
+            send_result(req_id, {
+                "sessionId": sid,
+                "models": {
+                    "currentModelId": "freebuff-default",
+                    "availableModels": [
+                        {
+                            "modelId": "freebuff-default",
+                            "name": "Freebuff (DeepSeek V4.1 Flash Fast)",
+                            "description": "Freebuff coding agent via local CLI",
+                        }
+                    ],
+                },
+            })
+        elif method == "session/set_model":
+            send_result(req_id, {})
+        elif method == "session/set_mode":
+            send_result(req_id, {})
+        elif method == "session/prompt":
+            sid = params.get("sessionId")
+            sess = sessions.get(sid)
+            if not sess:
+                send_error(req_id, -32602, f"Unknown sessionId: {sid}")
+                continue
+            text = extract_prompt_text(params.get("prompt"))
+            stop_reason = sess.prompt(text)
+            send_result(req_id, {"stopReason": stop_reason})
+        elif method == "session/cancel":
+            sid = params.get("sessionId")
+            sess = sessions.get(sid)
+            if sess:
+                sess.cancel_event.set()
+            if req_id is not None:
+                send_result(req_id, {})
+        elif req_id is not None:
+            send_error(req_id, -32601, f"Method not found: {method}")
+
+    for s in sessions.values():
+        s.close()
+
+
+if __name__ == "__main__":
+    main()

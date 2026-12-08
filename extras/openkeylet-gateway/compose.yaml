@@ -1,0 +1,37 @@
+name: okl-gateway
+services:
+  gateway:
+    build:
+      context: .
+      additional_contexts:
+        okl: ./src
+    image: okl-gateway:local
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    volumes: ["vault:/data"]
+    secrets: [token]
+    restart: unless-stopped
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    user: "1000:1000"
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run okl-gateway
+    volumes: ["./cloudflared.yml:/etc/cloudflared/config.yml:ro"]
+    secrets: [tunnel_creds]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [gateway]
+    profiles: [public]
+    restart: unless-stopped
+volumes:
+  vault:
+secrets:
+  token:
+    file: ./token
+  tunnel_creds:
+    file: ./tunnel-creds.json
